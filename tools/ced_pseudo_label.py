@@ -20,6 +20,13 @@ Filters, in order:
   tokens); "percentile" keeps the top p% events of the task, "thresh" applies
   an absolute mean-logprob cutoff.
 
+--anchor pair (sentence-level CRE, default from $PL_ANCHOR, else trigger): a record
+is anchored by its (subject, object) pair instead of its trigger/subject. The object
+must also appear in the sentence, H2 drops a candidate only when that exact pair is
+already labelled, and duplicates are (subject, relation, object). One subject usually
+holds several relations, so trigger-style dedup would throw most old triples away.
+Rows marked "is_memory" are skipped: their targets already hold every seen label.
+
 Usage:
   python tools/ced_pseudo_label.py --teacher <merged_dir> --data-dir data/ace_b10_perm0/1 \
       --streams data/ace_b10_perm0/streams.json --task-id 1 --out data/r6_run/1 \
@@ -39,6 +46,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 # the runners start this file as `python tools/ced_pseudo_label.py`, so sys.path[0] is tools/
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from chat_format import TEMPLATE_KWARGS, stop_ids  # noqa: E402
 from gen_backend import find_vllm_python, meta_model, resolve_generation_config, run_vllm, vllm_params  # noqa: E402
 
 
@@ -55,6 +63,14 @@ def parse_events(text):
         return json.loads(m.group(0)).get("events", [])
     except Exception:
         return []
+
+
+def object_of(e):
+    """Object span of a CRE record [subject, relation, [[object, "object"]], desc], else None."""
+    if len(e) > 2 and isinstance(e[2], list) and e[2] and isinstance(e[2][0], list) \
+            and e[2][0] and isinstance(e[2][0][0], str):
+        return e[2][0][0]
+    return None
 
 
 def find_spans(text, values, search_start=0):
@@ -109,18 +125,19 @@ def chat_prompts(tokenizer, rows, idxs):
     """The teacher's prompt text for each candidate row."""
     return [tokenizer.apply_chat_template(
         [{"role": "system", "content": rows[i]["system_prompt"]}, {"role": "user", "content": rows[i]["user_prompt"]}],
-        add_generation_prompt=True, tokenize=False, enable_thinking=False) for i in idxs]
+        add_generation_prompt=True, tokenize=False, **TEMPLATE_KWARGS) for i in idxs]
 
 
 def strip_stop(ids, tokenizer):
-    """Generated ids without eos/pad: the view event_conf_score aligns with the text."""
-    return [t for t in ids if t != tokenizer.eos_token_id and t != tokenizer.pad_token_id]
+    """Generated ids without eos/pad/end of turn: the view event_conf_score aligns with the text."""
+    stops = {tokenizer.eos_token_id, tokenizer.pad_token_id, *stop_ids(tokenizer)}
+    return [t for t in ids if t not in stops]
 
 
 def generate_hf(model, tokenizer, prompts, max_new_tokens, need_scores, device):
     """[(text, gen_ids, token_logprobs)] from model.generate(); the ids and log-probabilities are
     None without the confidence filter."""
-    enc = tokenizer(prompts, return_tensors="pt", padding=True, truncation=True, max_length=1024).to(device)
+    enc = tokenizer(prompts, return_tensors="pt", padding=True, add_special_tokens=False, truncation=True, max_length=1024).to(device)
     with torch.no_grad():
         out = model.generate(**enc, max_new_tokens=max_new_tokens, do_sample=False,
                              pad_token_id=tokenizer.eos_token_id,
@@ -144,7 +161,7 @@ def generate_vllm(teacher, tokenizer, prompts, max_new_tokens, need_scores, work
         return []
     config = resolve_generation_config(meta_model(teacher), None, do_sample=False, pad_token_id=tokenizer.eos_token_id)
     requests = [{"prompt_token_ids": ids, "max_tokens": max_new_tokens, "seed": 0}
-                for ids in tokenizer(prompts, truncation=True, max_length=1024)["input_ids"]]
+                for ids in tokenizer(prompts, add_special_tokens=False, truncation=True, max_length=1024)["input_ids"]]
     outputs = run_vllm(work_dir, teacher, requests, vllm_params(config, logprobs=need_scores), vllm_py=vllm_py)
     shutil.rmtree(work_dir, ignore_errors=True)
     texts = tokenizer.batch_decode([output["token_ids"] for output in outputs], skip_special_tokens=True)
@@ -152,6 +169,52 @@ def generate_vllm(teacher, tokenizer, prompts, max_new_tokens, need_scores, work
         return [(text, None, None) for text in texts]
     return [(text, strip_stop(output["token_ids"], tokenizer), torch.tensor(output["logprobs"], dtype=torch.float32))
             for output, text in zip(outputs, texts)]
+
+
+def keys_of(response):
+    """(lower-cased trigger, type) of every record in a response string."""
+    return {(str(e[0]).lower(), e[1]) for e in json.loads(response).get("events", [])
+            if isinstance(e, list) and len(e) >= 2}
+
+
+def oracle_dir_of(data_dir):
+    """data/ace_b10_perm0/1 -> data/ace_oracle_b10_perm0/1 (build_ced_perms.py --oracle: same rows,
+    old-type records kept), or None when the prefix has no oracle form."""
+    base, task = os.path.split(os.path.normpath(data_dir))
+    name = os.path.basename(base)
+    oracle = re.sub(r"_(b\d+_perm\d+)$", r"_oracle_\1", name)
+    return None if oracle == name else os.path.join(os.path.dirname(base), oracle, task)
+
+
+def pl_quality(rows, gold_resp, oracle_rows, old_types, pending, all_scores, cand_idx):
+    """Precision / recall of the pseudo-labels against the records the split stripped, matched on
+    (trigger, type) as tools/ced_pl_quality.py does: memory rows skipped, recall over every stripped
+    record (no-event rows included). Also at other shares q of the confidence filter: the same
+    teacher answers, only the cutoff moves. None when the oracle rows do not line up."""
+    if len(oracle_rows) != len(rows) or any(r["user_prompt"] != o["user_prompt"] for r, o in zip(rows, oracle_rows)):
+        return None
+    golds, stripped = {}, {}
+    for i, (g, o) in enumerate(zip(gold_resp, oracle_rows)):
+        gold = keys_of(g)
+        if rows[i].get("is_memory") or (gold and {ty for _, ty in gold} <= old_types):
+            continue
+        golds[i], stripped[i] = gold, keys_of(o["response"]) - gold
+    n_stripped = sum(len(s) for s in stripped.values())
+
+    def score(added):  # row -> added keys
+        n_added = sum(len(a) for a in added.values())
+        hit = sum(len(a & stripped[i]) for i, a in added.items())
+        return {"added": n_added, "hit": hit, "precision": round(100 * hit / max(n_added, 1), 2),
+                "recall": round(100 * hit / max(n_stripped, 1), 2)}
+
+    out = {"stripped": n_stripped, "stripped_in_candidates": sum(len(stripped.get(i, ())) for i in cand_idx),
+           "kept": score({i: keys_of(rows[i]["response"]) - golds[i] for i in stripped})}
+    if all_scores:
+        for q in (30, 50, 70, 100):
+            cut = all_scores[min(int(len(all_scores) * (1 - q / 100.0)), len(all_scores) - 1)]
+            out[f"q{q}"] = score({i: {(str(ev[0]).lower(), ev[1]) for ev, s in evs if s is None or s >= cut} - golds[i]
+                                  for i, evs in pending.items() if i in stripped})
+    return out
 
 
 def main():
@@ -174,8 +237,14 @@ def main():
                     help="keep the top p%% highest-scored events of the task")
     ap.add_argument("--conf-thresh", type=float, default=None,
                     help="absolute mean-logprob cutoff (e.g. -0.5)")
+    ap.add_argument("--anchor", choices=["trigger", "pair"],
+                    default=os.environ.get("PL_ANCHOR", "trigger"),
+                    help="pair: anchor = (subject, object), for sentence-level CRE")
     ap.add_argument("--gen-backend", choices=["hf", "vllm"], default="hf",
                     help="vllm: the teacher's answers come from vLLM (gen_backend.py), same settings")
+    ap.add_argument("--oracle-dir", default="auto",
+                    help="unstripped split for PL precision/recall in the log: auto = the --oracle build "
+                         "next to --data-dir (data/ace_oracle_b10_perm<p>/<t>) when it exists, none = off")
     args = ap.parse_args()
 
     if args.conf_filter == "thresh" and args.conf_thresh is None:
@@ -201,8 +270,11 @@ def main():
         print(f"lexicon: {len(lexicon)} (trigger,type) pairs from tasks 0..{args.task_id-1}")
 
     rows = [json.loads(l) for l in open(os.path.join(args.data_dir, "train.jsonl"))]
+    gold_resp = [r["response"] for r in rows]  # before the merge below rewrites them
 
     tokenizer = AutoTokenizer.from_pretrained(args.teacher, padding_side="left")
+    if tokenizer.pad_token_id is None:   # Llama 3 ships none; Qwen's is <|endoftext|>
+        tokenizer.pad_token = tokenizer.convert_ids_to_tokens(stop_ids(tokenizer)[1])
 
     need_scores = args.conf_filter != "none"
 
@@ -210,6 +282,8 @@ def main():
     # replay exemplars and pure no-event rows keeps teacher calls low-risk)
     cand_idx = []
     for i, r in enumerate(rows):
+        if r.get("is_memory"):  # sentence-level CRE memory: already fully annotated
+            continue
         gold = json.loads(r["response"]).get("events", [])
         types = {e[1] for e in gold}
         if types - old_types:
@@ -241,8 +315,12 @@ def main():
             r = rows[i]
             sent = input_text_of(r["user_prompt"]) or ""
             gold = json.loads(r["response"]).get("events", [])
-            gold_keys = {(e[0], e[1]) for e in gold}
-            gold_triggers = {str(e[0]).lower() for e in gold if isinstance(e, list) and e}
+            if args.anchor == "pair":
+                gold_keys = {(e[0], e[1], object_of(e)) for e in gold}
+                gold_anchors = {(str(e[0]).lower(), str(object_of(e)).lower()) for e in gold}
+            else:
+                gold_keys = {(e[0], e[1]) for e in gold}
+                gold_triggers = {str(e[0]).lower() for e in gold if isinstance(e, list) and e}
             for e in parse_events(text):
                 if not isinstance(e, list) or len(e) < 2:
                     continue
@@ -251,14 +329,26 @@ def main():
                     continue
                 if not isinstance(trig, str) or trig not in sent:
                     continue
-                if (trig, ty) in gold_keys:
-                    continue
-                # H2: never contradict a gold label on the same/overlapping token
-                if args.conflict_dedup:
-                    tl = trig.lower()
-                    if any(tl == g or tl in g or g in tl for g in gold_triggers):
+                if args.anchor == "pair":
+                    obj = object_of(e)
+                    if obj is None or obj not in sent:
+                        continue
+                    key, anchor = (trig, ty, obj), (trig.lower(), obj.lower())
+                    if key in gold_keys:
+                        continue
+                    # H2 for pairs: never put a second label on an already labelled pair
+                    if args.conflict_dedup and anchor in gold_anchors:
                         n_dropped_conflict += 1
                         continue
+                else:
+                    if (trig, ty) in gold_keys:
+                        continue
+                    # H2: never contradict a gold label on the same/overlapping token
+                    if args.conflict_dedup:
+                        tl = trig.lower()
+                        if any(tl == g or tl in g or g in tl for g in gold_triggers):
+                            n_dropped_conflict += 1
+                            continue
                 if args.lexicon_filter and (trig.lower(), ty) not in lexicon:
                     continue
                 args_clean = []
@@ -273,11 +363,16 @@ def main():
                 if need_scores:
                     score = event_conf_score(text, trig, ty, gid, lp, tokenizer)
                 pending.setdefault(i, []).append((ev, score))
-                gold_keys.add((trig, ty))
-                if args.conflict_dedup:
-                    # an accepted pseudo trigger also blocks later overlapping
-                    # pseudo events (pseudo-vs-pseudo conflicts, not just gold)
-                    gold_triggers.add(trig.lower())
+                if args.anchor == "pair":
+                    gold_keys.add(key)
+                    if args.conflict_dedup:
+                        gold_anchors.add(anchor)
+                else:
+                    gold_keys.add((trig, ty))
+                    if args.conflict_dedup:
+                        # an accepted pseudo trigger also blocks later overlapping
+                        # pseudo events (pseudo-vs-pseudo conflicts, not just gold)
+                        gold_triggers.add(trig.lower())
                 n_seen += 1
         n_done += len(idxs)
         print(f"pseudo-label {n_done}/{len(cand_idx)} "
@@ -325,6 +420,26 @@ def main():
               for q in (10, 30, 50, 70, 90) if len(all_scores) > 10}
         stats["score_dist"] = {"n": len(all_scores), "mean": st.mean(all_scores),
                                "min": all_scores[0], "max": all_scores[-1], **qs}
+    oracle_dir = oracle_dir_of(args.data_dir) if args.oracle_dir == "auto" else \
+        (None if args.oracle_dir == "none" else args.oracle_dir)
+    if oracle_dir and os.path.exists(os.path.join(oracle_dir, "train.jsonl")):
+        try:  # a log line only: never let it fail the pseudo-labeling
+            q = pl_quality(rows, gold_resp, [json.loads(l) for l in open(os.path.join(oracle_dir, "train.jsonl"))],
+                           old_types, pending, all_scores, cand_idx)
+            if q is None:
+                print(f"PL_QUALITY skipped: {oracle_dir} rows do not line up with {args.data_dir}")
+            else:
+                stats["pl_quality"] = q
+                print(f"PL_QUALITY task{args.task_id} vs {oracle_dir}: stripped {q['stripped']} "
+                      f"({q['stripped_in_candidates']} in candidate rows)")
+                for k in ["kept"] + [k for k in q if k.startswith("q")]:
+                    v = q[k]
+                    print(f"PL_QUALITY task{args.task_id} {k:>5s}: added {v['added']} hit {v['hit']} "
+                          f"P {v['precision']:.2f} R {v['recall']:.2f}")
+        except Exception as e:
+            print(f"PL_QUALITY failed: {e!r}")
+    elif oracle_dir:
+        print(f"PL_QUALITY skipped: no {oracle_dir}/train.jsonl")
     with open(os.path.join(args.out, "pl_stats.json"), "w") as f:
         json.dump(stats, f)
     print("STATS", json.dumps(stats))

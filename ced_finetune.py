@@ -383,6 +383,7 @@ def finetune(args, tokenizer: AutoTokenizer, model: deepspeed.DeepSpeedEngine, o
     SD_STAT_KEYS = ("steps", "active", "rows", "truncated", "unparsed", "kept", "masked_rec", "masked_tok")
     sd_win = dict.fromkeys(SD_STAT_KEYS, 0)
     assert args.ced_sd or args.ced_sd_mix == "sum", "--ced-sd-mix random needs --ced-sd"
+    assert args.ced_sd or not args.ced_sd_only, "--ced-sd-only needs --ced-sd"
     if args.ced_sd:
         assert not args.student_gen, "--ced-sd and --student-gen both replace generation; use one"
         assert dataset["train"].t_lm_ctx is not None, \
@@ -671,6 +672,9 @@ def main():
         
         if args.eval_interval == -1:
             args.eval_interval = args.train_iters_per_epoch
+        elif args.eval_interval == -2:
+            # only the evaluation after the last update: the one the result tables read
+            args.eval_interval = args.total_iters
     
     model, optimizer, lr_scheduler = setup_model_and_optimizer(args, ds_config, device, set_optim=args.do_train)
     check_gen_backend(args, model, tokenizer)     # --gen-backend vllm: refuse before the first update

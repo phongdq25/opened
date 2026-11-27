@@ -255,6 +255,11 @@ def sd_prepare(args, tokenizer, model, ema, gen_data, no_model_batch, device):
         sd_omission_mask(args, tokenizer, prompts, responses, label, kept_rows, no_model_batch["label"], stats)
         if not (label != -100).any():
             return None, stats
+    if args.ced_sd_skip_tokens > 0:
+        # SDFT num_loss_tokens_to_skip: label row k holds response k from its first token
+        label[:, :args.ced_sd_skip_tokens] = -100
+        if not (label != -100).any():
+            return None, stats
     return {"ids": s_ids, "mask": s_mask, "pos": s_pos, "label": label, "t_logits": t_logits,
             "rows": kept_rows, "t_entropy": sd_teacher_entropy(t_logits, label),
             "resp_len": sum(len(r) for r in responses) / len(responses)}, stats

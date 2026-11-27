@@ -520,6 +520,9 @@ def main():
         
         if args.eval_interval == -1:
             args.eval_interval = args.train_iters_per_epoch
+        elif args.eval_interval == -2:
+            # only the evaluation after the last update: the one the result tables read
+            args.eval_interval = args.total_iters
     
     model, optimizer, lr_scheduler = setup_model_and_optimizer(args, ds_config, device, set_optim=args.do_train)
     check_gen_backend(args, model, tokenizer)     # --gen-backend vllm: refuse before the first update

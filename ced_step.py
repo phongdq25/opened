@@ -119,6 +119,25 @@ def ced_step_loss(args, model, teacher_model, model_batch, no_model_batch, captu
     device = label.device
     n = label.size(0)
     groups = group_slices(n, args.loss_group_size)
+    n_full = args.batch_size // args.loss_group_size
+    zero = torch.zeros((), device=device)
+    if getattr(args, "ced_sd_only", False):
+        # SDFT baseline: no CE and no KD, so neither the student's nor the teacher's reference
+        # forward runs. A step with nothing to distil still needs a loss attached to the
+        # trainable weights for backward().
+        attached = sum(p.sum() for p in model.parameters() if p.requires_grad) * 0.0
+        sd_terms = []
+        if sd_batch is not None:
+            capture["on"] = False
+            sd_logits = sd_student_logits(model, sd_batch)
+            capture["on"] = True
+            sd_rows = torch.as_tensor(sd_batch["rows"], device=device)
+            for gs in groups:
+                sd_g = sd_group_loss(args, sd_logits, sd_batch, (sd_rows >= gs.start) & (sd_rows < gs.stop))
+                if sd_g is not None:
+                    sd_terms.append(sd_g)
+        sd_sum = torch.stack(sd_terms).sum() if sd_terms else zero
+        return StepLoss(attached + args.ced_sd_weight * sd_sum / n_full, zero, zero, sd_sum.detach(), len(sd_terms))
     is_replay = no_model_batch["is_replay"].to(device)
     old_token_mask = no_model_batch.get("old_token_mask")
     new_token_mask = no_model_batch.get("new_token_mask")
@@ -225,8 +244,6 @@ def ced_step_loss(args, model, teacher_model, model_batch, no_model_batch, captu
         lms.append(lm.detach())
         distils.append(distil.detach())
 
-    zero = torch.zeros((), device=device)
-    n_full = args.batch_size // args.loss_group_size
     return StepLoss(torch.stack(losses).sum() / n_full, torch.stack(lms).sum() / n_full,
                     torch.stack(distils).sum() / n_full,
                     torch.stack(sd_terms).sum() if sd_terms else zero, len(sd_terms))
